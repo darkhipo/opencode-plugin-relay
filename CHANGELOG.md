@@ -1,5 +1,14 @@
 ## 1.3.3
 
+## 1.3.4
+
+- Empty/tool-only turns no longer kill an armed exchange: turn processing is
+  retried with capped exponential backoff (2.5s through 30s, six attempts).
+  Successful prose resets the watchdog. A stall now ends with a logged
+  `stall-timeout` and a disarmed relay instead of an indefinite silent wait.
+- `relay.empty-retry.integration.test.mjs`: five regression checks for late
+  prose, watchdog reset, capped delays, and timeout disarm, wired into `npm test`.
+
 - README: a Releasing section — bump, commit, tag, push; CI publishes on the
   tag. A hand-run `npm publish` fails loudly with E409 and reddens the tag's
   CI run (measured on v1.3.2).

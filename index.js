@@ -50,6 +50,9 @@ import { join } from "node:path";
 
 const INLINE_LIMIT = 16 * 1024;      // below: forward inline; above: store a ref
 const QUIET_MS = 2500;               // step-quiet window before a turn is processed
+const EMPTY_RETRY_BASE_MS = Number(process.env.MODEL_RELAY_EMPTY_RETRY_BASE_MS || 2500);
+const EMPTY_RETRY_MAX_MS = Number(process.env.MODEL_RELAY_EMPTY_RETRY_MAX_MS || 30000);
+const EMPTY_RETRY_MAX_ATTEMPTS = Number(process.env.MODEL_RELAY_EMPTY_MAX_ATTEMPTS || 6);
 // ---- CONFIG (A3): single block, tool-namespaced defaults. Override with
 // MODEL_RELAY_HOME for a custom root. Default is the portable
 // ~/.config/opencode/relay; an existing ~/.multiaim relay-state.json marks a
@@ -128,6 +131,7 @@ const LEGACY_EVENT_MAP = {
   "state-restored": "armed", "loaded": "armed", "setup-start": "warn",
   "state-restore-failed": "warn", "context-read-failed": "warn",
   "prompt-hook-no-text": "cmd-skip", "empty-response": "empty-skip",
+  "empty-retry": "debug", "stall-timeout": "dropped",
   "partner-gone": "dropped", "relay-command-error": "warn",
 };
 const LOG_MAX_LINES = 10000;
@@ -309,6 +313,7 @@ export default Plugin.define({
     log("setup-start");
     const relays = new Map();   // sid -> { partner, turns, count, speaker }
     const quietTimers = new Map();
+    const emptyRetries = new Map();  // sid -> consecutive empty-response attempts
     // A1: exact command text per session, once per process — CAPPED so a
     // long-lived window does not grow the Set without bound.
     const handledCommands = new Set();
@@ -347,6 +352,11 @@ export default Plugin.define({
     }
 
     function drop(sid) {
+      emptyRetries.delete(sid);
+      if (quietTimers.has(sid)) {
+        clearTimeout(quietTimers.get(sid));
+        quietTimers.delete(sid);
+      }
       const r = relays.get(sid);
       if (r) relays.delete(r.partner);
       relays.delete(sid);
@@ -626,7 +636,21 @@ export default Plugin.define({
         return;
       }
       const text = messageText(lastAssistant);
-      if (!text.trim()) { log("empty-response", sid.slice(0, 14)); return; }
+      if (!text.trim()) {
+        log("empty-response", sid.slice(0, 14));
+        const attempt = (emptyRetries.get(sid) || 0) + 1;
+        emptyRetries.set(sid, attempt);
+        if (attempt >= EMPTY_RETRY_MAX_ATTEMPTS) {
+          log("stall-timeout", `stall-timeout: ${sid.slice(0, 14)}: ${attempt} empty turns; disarming after capped retries`);
+          drop(sid);
+          return;
+        }
+        const delay = Math.min(EMPTY_RETRY_BASE_MS * (2 ** (attempt - 1)), EMPTY_RETRY_MAX_MS);
+        log("empty-retry", `${sid.slice(0, 14)}: attempt ${attempt}/${EMPTY_RETRY_MAX_ATTEMPTS} next=${delay}ms`);
+        queueTurnEnd(sid, delay);
+        return;
+      }
+      emptyRetries.delete(sid);
 
       const partner = relays.get(relay.partner);
       if (!partner) { log("partner-gone", relay.partner.slice(0, 14)); relays.delete(sid); saveState(); return; }
@@ -716,12 +740,16 @@ export default Plugin.define({
       }
     }
 
-    function onStepEnded(sid) {
+    function queueTurnEnd(sid, delay = QUIET_MS) {
       if (quietTimers.has(sid)) clearTimeout(quietTimers.get(sid));
       quietTimers.set(sid, setTimeout(() => {
         quietTimers.delete(sid);
         void processTurnEnd(sid);
-      }, QUIET_MS));
+      }, delay));
+    }
+
+    function onStepEnded(sid) {
+      queueTurnEnd(sid);
     }
 
     // session-id capture + the latched no-text diagnostic (see COMMAND CHANNEL)
